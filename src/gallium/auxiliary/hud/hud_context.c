@@ -74,6 +74,14 @@
 #define HUD_DEFAULT_ROTATION 0
 #define HUD_DEFAULT_OPACITY 66
 
+/*
+ * Upper bound on a GALLIUM_HUD config string. This matches
+ * OS_ANDROID_OPTION_MAX_VALUE in util/os_misc.c, which caps a value assembled
+ * from split Android properties, so a private copy never truncates something
+ * the option layer was able to return.
+ */
+#define HUD_MAX_ENV_VALUE 4096
+
 /* Control the visibility of all HUD contexts */
 static bool huds_visible = HUD_DEFAULT_VISIBILITY;
 static int hud_scale = HUD_DEFAULT_SCALE;
@@ -1982,8 +1990,20 @@ hud_create(struct cso_context *cso, struct hud_context *share,
       else
          default_period_ms = 500;
    }
-   const char *env = debug_get_option("GALLIUM_HUD",
+   const char *env_opt = debug_get_option("GALLIUM_HUD",
       emulate_libgl_show_fps ? "stdout,fps" : NULL);
+   /*
+    * os_get_option() hands back a pointer into a buffer shared by every option
+    * read in the process, so it is only valid until the next one. The driver
+    * reads options of its own while the draw context is built below, well
+    * after this point, so keep a private copy of the config string instead of
+    * dereferencing that shared buffer when the panes are parsed.
+    */
+   char env_buf[HUD_MAX_ENV_VALUE];
+   env_buf[0] = '\0';
+   if (env_opt)
+      strlcpy(env_buf, env_opt, sizeof(env_buf));
+   const char *env = env_buf[0] ? env_buf : NULL;
 #if DETECT_OS_POSIX
    unsigned signo = debug_get_num_option("GALLIUM_HUD_TOGGLE_SIGNAL", 0);
    static bool sig_handled = false;

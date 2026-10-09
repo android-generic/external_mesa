@@ -302,10 +302,22 @@ os_get_android_option(const char *name)
          return os_android_option_value;
       }
 
-      /* No split value, fall back to the plain property. */
+      /* No split value, fall back to the plain property.
+       *
+       * Read into a local rather than straight into the returned buffer:
+       * property_get() writes value[0] = 0 when the property is missing, so
+       * passing the shared buffer here would truncate a value that a previous
+       * call already handed out and that the caller may still be holding.
+       * os_get_option() returns this buffer directly, so callers such as
+       * hud_create() keep the pointer across several further option reads.
+       */
+      char plain_value[PROPERTY_VALUE_MAX];
       full_key[base_len] = '\0';
-      if (property_get(full_key, os_android_option_value, NULL) > 0)
+      if (property_get(full_key, plain_value, NULL) > 0) {
+         strlcpy(os_android_option_value, plain_value,
+                 sizeof(os_android_option_value));
          return os_android_option_value;
+      }
    }
    return NULL;
 }
