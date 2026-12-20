@@ -38,6 +38,13 @@
 #if DETECT_OS_WINDOWS
 #include <windows.h>
 #endif
+#if DETECT_OS_ANDROID
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#endif
 #if DETECT_OS_BSD
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -172,6 +179,66 @@ get_cpu_stats(unsigned cpu_index, uint64_t *busy_time, uint64_t *total_time)
 
 #else
 
+#if DETECT_OS_ANDROID
+
+/*
+ * Android cannot give an app /proc/stat: it is labelled proc_stat and there is
+ * no allow rule for any app domain, so the open is denied. priv_app carries a
+ * dontaudit for it, which is why the failure to read is silent rather than
+ * noisy.
+ *
+ * mesa_overlay_daemon exists for exactly this. It runs in its own domain with
+ * allow mesa_overlay_daemon proc_stat:file r_file_perms, and serves the
+ * aggregate "cpu" line as "<total> <idle>" over an abstract socket. Same
+ * protocol the Vulkan overlay layer already speaks, so this is a copy of
+ * get_cpu_times() from src/vulkan/overlay-layer/overlay.cpp.
+ *
+ * Returns false when the daemon is not running, in which case the caller falls
+ * back to reading /proc/stat directly, which is what happens on a desktop or
+ * in any process that happens to be allowed to read it.
+ */
+static bool
+get_cpu_stats_from_daemon(uint64_t *busy_time, uint64_t *total_time)
+{
+   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   if (fd < 0)
+      return false;
+
+   struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+   struct sockaddr_un addr;
+   memset(&addr, 0, sizeof(addr));
+   addr.sun_family = AF_UNIX;
+   strncpy(&addr.sun_path[1], "mesa_overlay_stat", sizeof(addr.sun_path) - 2);
+
+   if (connect(fd, (struct sockaddr *)&addr,
+               sizeof(sa_family_t) + strlen("mesa_overlay_stat") + 1) < 0) {
+      close(fd);
+      return false;
+   }
+
+   char buf[64] = {0};
+   if (read(fd, buf, sizeof(buf) - 1) <= 0) {
+      close(fd);
+      return false;
+   }
+   close(fd);
+
+   uint64_t total = 0, idle = 0;
+   if (sscanf(buf, "%" PRIu64 " %" PRIu64, &total, &idle) != 2)
+      return false;
+
+   if (total == 0 || idle > total)
+      return false;
+
+   *total_time = total;
+   *busy_time = total - idle;
+   return true;
+}
+
+#endif /* DETECT_OS_ANDROID */
+
 static bool
 get_cpu_stats(unsigned cpu_index, uint64_t *busy_time, uint64_t *total_time)
 {
@@ -183,6 +250,16 @@ get_cpu_stats(unsigned cpu_index, uint64_t *busy_time, uint64_t *total_time)
       strcpy(cpuname, "cpu");
    else
       sprintf(cpuname, "cpu%u", cpu_index);
+
+#if DETECT_OS_ANDROID
+   /*
+    * The daemon only serves the aggregate line, so per-core counters still have
+    * to come from /proc/stat. Those do not work inside an app either, but they
+    * do in a process that is allowed to read it, so the fallback stays.
+    */
+   if (cpu_index == ALL_CPUS && get_cpu_stats_from_daemon(busy_time, total_time))
+      return true;
+#endif
 
    f = fopen("/proc/stat", "r");
    if (!f)
@@ -238,7 +315,18 @@ query_cpu_load(struct hud_graph *gr, struct pipe_context *pipe)
          uint64_t cpu_busy, cpu_total;
          double cpu_load;
 
-         get_cpu_stats(info->cpu_index, &cpu_busy, &cpu_total);
+         if (!get_cpu_stats(info->cpu_index, &cpu_busy, &cpu_total)) {
+            info->last_time = now;
+            return;
+         }
+         if (info->last_cpu_total == 0 ||
+             cpu_total <= info->last_cpu_total ||
+             cpu_busy < info->last_cpu_busy) {
+            info->last_cpu_busy = cpu_busy;
+            info->last_cpu_total = cpu_total;
+            info->last_time = now;
+            return;
+         }
 
          cpu_load = (cpu_busy - info->last_cpu_busy) * 100 /
                     (double)(cpu_total - info->last_cpu_total);
