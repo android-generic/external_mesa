@@ -51,6 +51,12 @@
 #endif
 #endif /* DETECT_OS_WINDOWS */
 
+#if DETECT_OS_ANDROID
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+#endif
+
 #include "hud/hud_context.h"
 #include "hud/hud_private.h"
 
@@ -1575,13 +1581,22 @@ hud_parse_env_var(struct hud_context *hud, struct pipe_screen *screen,
       }
       else {
          FREE(pane);
+         pane = NULL;
       }
    }
 
    /* Draw device after below the last graph. */
    if (device) {
       hud->record_device_x = x;
-      hud->record_device_y = (pane && pane->num_graphs) ? (pane->y2 + 1.5 * hud->font.glyph_height) : y;
+      if (hud->simple) {
+         hud->record_device_y = (pane && pane->num_graphs)
+            ? (pane->y_simple + (pane->num_graphs + 1) * hud->font.glyph_height)
+            : y_simple;
+      } else {
+         hud->record_device_y = (pane && pane->num_graphs)
+            ? (pane->y2 + (pane->num_graphs + 0.5) * hud->font.glyph_height)
+            : y;
+      }
    }
 
    const char *hud_dump_dir = os_get_option("GALLIUM_HUD_DUMP_DIR");
@@ -1935,6 +1950,67 @@ hud_init_velems(struct cso_velems_state *velems, unsigned stride)
    }
 }
 
+#if DETECT_OS_ANDROID
+/*
+ * Optional per-app filter for Android (GALLIUM_HUD_APP /
+ * vendor.mesa.gallium.hud.app). Accepts a comma-separated list of package or
+ * process names (including split .001/.002/... properties via os_get_option()).
+ * When unset or empty, all processes match (global behaviour). When set, only
+ * processes whose /proc/self/cmdline argv[0] matches an entry exactly or as a
+ * "<pkg>:<subprocess>" prefix create a HUD.
+ */
+static bool
+hud_matches_target_app(void)
+{
+   const char *filter = os_get_option("GALLIUM_HUD_APP");
+   if (!filter || !*filter)
+      return true;
+
+   char proc_name[256];
+   int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return false;
+
+   ssize_t n = read(fd, proc_name, sizeof(proc_name) - 1);
+   close(fd);
+   if (n <= 0)
+      return false;
+   proc_name[n] = '\0';
+
+   size_t proc_len = strlen(proc_name);
+   if (proc_len == 0)
+      return false;
+
+   const char *p = filter;
+   while (*p) {
+      while (*p == ',' || *p == ' ' || *p == '\t')
+         p++;
+      if (!*p)
+         break;
+
+      const char *start = p;
+      while (*p && *p != ',')
+         p++;
+
+      const char *end = p;
+      while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+         end--;
+
+      size_t len = (size_t)(end - start);
+      if (len == 0)
+         continue;
+
+      if ((proc_len == len && memcmp(proc_name, start, len) == 0) ||
+          (proc_len > len && proc_name[len] == ':' &&
+           memcmp(proc_name, start, len) == 0)) {
+         return true;
+      }
+   }
+
+   return false;
+}
+#endif
+
 /**
  * Create the HUD.
  *
@@ -2030,6 +2106,11 @@ hud_create(struct cso_context *cso, struct hud_context *share,
       print_help(screen);
       return NULL;
    }
+
+#if DETECT_OS_ANDROID
+   if (!hud_matches_target_app())
+      return NULL;
+#endif
 
    hud = CALLOC_STRUCT(hud_context);
    if (!hud)
